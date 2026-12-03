@@ -1814,6 +1814,7 @@ function doPost(e) {
     //    당근 광고비처럼 「충전식」이라 영수증이 없는 것들을 위한 통로입니다.
     //    앱에서 계정을 고르고 금액을 적어 보내면 로그에 한 줄 들어갑니다.
     if (data.action === 'direct') return 직접입력_(data);
+    if (data.action === 'salesSet') return 매출수기라우터_(data);   // ✏️ 26-12-03 사장앱 매출 고치기
     // 🧾 26-11-14 원당 9/22 섞인 줄 — 미리보기는 몇 번이든 · 적용은 한 번만 (속성 원당카드섞임_261114)
     if (data.action === 'fix261114') {
       var P = PropertiesService.getScriptProperties();
@@ -2230,10 +2231,53 @@ function 기록키_(item, amount) {
          String(item.분류 || '기타').trim() + '|' + amount;
 }
 
+/* ✏️ 26-12-03 사장님 「매출 수기 입력 · 가끔 오류 때문에 잘못 올라가거나 공백 · 실수로 넘기는 경우 · 수동으로도 체크 · 해당 일을 클릭하면 뜨는 카드에 수정」
+   사장앱 다이어리 날 카드 → 사장앱 서버(로그인 확인) → 여기 {action:'salesSet', key, store, date, vals:{카드매출,현금매출,배달매출}}
+   열쇠  스크립트 속성 SALES_KEY = 사장앱 Netlify 환경변수 OWNER_BOT_KEY 와 같은 값 (코드·저장소에 없음) · 없으면 거절
+   하는 일 (그 날 · 그 지점 · 그 분류만)
+     지금 합 = 새 값 → 아무것도 안 함
+     다르면  있던 줄은 분류 「카드매출_수기대체」처럼 바꿔 합계에서 빠지게 (지우지 않음 · 규칙 ④) → 새 줄 「[수기]매출_지점_날짜_분류」
+   ⚠️ 나중에 그날 마감정산서가 또 분석돼 들어오면 recordDataSafely 가 「_수기있음」으로 넣어 두 번 안 잡힘
+   ⚠️ 전진법 — 사장님이 그날을 고칠 때만 그날만 */
+var 매출분류_ = ['카드매출', '현금매출', '배달매출'];
+function 매출수기라우터_(data) {
+  var key = PropertiesService.getScriptProperties().getProperty('SALES_KEY');
+  if (!key || String(data.key || '') !== key) return jsonOut_({ ok: false, error: '열쇠가 맞지 않습니다' });
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(30000); } catch (e) { return jsonOut_({ ok: false, error: '다른 처리가 돌고 있어요 — 잠시 뒤 다시' }); }
+  try { return jsonOut_(매출수기_(data)); } catch (e) { return jsonOut_({ ok: false, error: e.message }); } finally { lock.releaseLock(); }
+}
+function 매출수기_(data) {
+  var store = String(data.store || ''), ymd = String(data.date || ''), vals = data.vals || {};
+  if (!BRANCH_CONFIG[store]) return { ok: false, error: '지점 모름' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return { ok: false, error: '날짜 모양' };
+  var lg = SpreadsheetApp.openById(BRANCH_CONFIG[store].ssId).getSheetByName('지출및매출로그'); ensureHeaders(lg);
+  var last = lg.getLastRow(), v = last > 1 ? lg.getRange(2, 1, last - 1, 6).getValues() : [];
+  var nowStr = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss'), 바뀜 = [];
+  매출분류_.forEach(function (cat) {
+    if (vals[cat] === undefined || vals[cat] === null || vals[cat] === '') return;
+    var 새 = Math.max(0, Math.round(Number(String(vals[cat]).replace(/[^0-9.-]/g, '')) || 0)), 줄 = [], 합 = 0;
+    v.forEach(function (r, i) {
+      if (String(r[1]).trim() !== cat) return;
+      var d = toDate_(r[0]); if (!d || Utilities.formatDate(d, TIMEZONE, 'yyyy-MM-dd') !== ymd) return;
+      var 지 = String(r[4] || '').trim(); if (지 && 지 !== store && 지.indexOf(store.replace('점', '')) < 0) return;
+      줄.push(i + 2); 합 += Number(r[3]) || 0;
+    });
+    if (합 === 새) return;
+    줄.forEach(function (row) { lg.getRange(row, 2).setValue(cat + '_수기대체'); });
+    if (새 > 0) lg.appendRow([ymd, cat, '[수기] 사장앱 ' + cat, 새, store, '[수기]매출_' + store + '_' + ymd + '_' + cat, nowStr, '']);
+    바뀜.push({ 분류: cat, 전: 합, 후: 새, 대체: 줄.length });
+    Logger.log('✏️ 매출 수기 [' + store + '] ' + ymd + ' ' + cat + ' ' + 합.toLocaleString() + ' → ' + 새.toLocaleString() + ' (' + 줄.length + '줄 대체)');
+  });
+  SpreadsheetApp.flush();
+  return { ok: true, 바뀜: 바뀜 };
+}
+
 function recordDataSafely(sheet, items, branchName, fileName, fileId, docType) {
   var timestamp = Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm:ss");
   var rows = [], 거른것 = [];
   var 이미있음 = 기존기록키_(sheet);   // 시트에 이미 있는 것
+  var 수기키 = null;   // ✏️ 26-12-03 [수기]매출 표시 — 필요할 때만 읽음
   var 중복 = 0;
 
   items.forEach(function(item) {
@@ -2258,7 +2302,10 @@ function recordDataSafely(sheet, items, branchName, fileName, fileId, docType) {
     }
     if (key) 이미있음[key] = true;   // 같은 사진 안에서 두 번 나오는 것도 막는다
 
-    rows.push([item.날짜||"", item.분류||"기타", item.항목명||"", amount, branchName, fileName, timestamp, fileId||""]);
+    // ✏️ 26-12-03 사장님이 사장앱에서 그날 매출을 손으로 넣었으면, 늦게 들어온 마감정산서 매출은 「_수기있음」으로 (두 번 안 잡힘)
+    var 분류 = item.분류 || "기타";
+    if (매출분류_.indexOf(분류) >= 0) { if (!수기키) 수기키 = 수기매출키_(sheet); if (수기키[branchName + '_' + item.날짜 + '_' + 분류]) { 분류 = 분류 + '_수기있음'; 거른것.push('   ✏️ ' + item.날짜 + ' ' + item.분류 + ' — 사장님 수기가 있어 합계에서 뺌'); } }
+    rows.push([item.날짜||"", 분류, item.항목명||"", amount, branchName, fileName, timestamp, fileId||""]);
     Logger.log("   " + item.날짜 + " | " + item.분류 + " | " + amount.toLocaleString() + "원");
   });
 
@@ -2268,6 +2315,12 @@ function recordDataSafely(sheet, items, branchName, fileName, fileId, docType) {
   rows.forEach(function(r) { sheet.appendRow(r); });
   SpreadsheetApp.flush();
   return { success: true, count: rows.length, 거름: 거른것.length, 중복: 중복 };
+}
+
+function 수기매출키_(sheet) {
+  var o = {}, last = sheet.getLastRow(); if (last < 2) return o;
+  sheet.getRange(2, 6, last - 1, 1).getValues().forEach(function (r) { var m = String(r[0]).match(/^\[수기\]매출_(.+)$/); if (m) o[m[1]] = true; });
+  return o;
 }
 
 function isAlreadyProcessedById(sheet, fileId) {
