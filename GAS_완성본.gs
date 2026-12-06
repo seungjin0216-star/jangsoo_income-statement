@@ -209,6 +209,15 @@ function staffRouterIn_(data) {
       case 'staffList'  : return jsonOut_({ ok: true, data: staffList_() });
       case 'staffSave'  : return jsonOut_(staffSave_(data.staff));
       case 'staffSync'  : return jsonOut_(staffSyncAll_(data.ym));
+      /* 💵 26-12-06 사장님 「알바 어플에서 지급 완료를 했는데 뒤늦게 해서인가 인건비 반영이 안 됨 · 지급하자마자 자동으로 손익계산서에」
+         알바계산기가 지급·지급 취소·전체 지급 뒤에 부름 → 그 달 알바 인건비를 알바 시트에서 다시 계산 (금액을 받지 않음 · 같은 금액이면 안 씀) */
+      /* 🔄 26-12-06 지금 최신화 — 밀린 영수증을 1분 뒤 처리 시작 + 지난달·이번 달 알바 인건비 다시 계산 (금액을 받지 않음 · 사장앱 「최신화」 버튼 자리) */
+      case 'refreshNow' : { ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === '영수증이어처리') ScriptApp.deleteTrigger(t); });
+                            ScriptApp.newTrigger('영수증이어처리').timeBased().after(60 * 1000).create();
+                            [0, 1].forEach(function (k) { var d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - k); var ym = Utilities.formatDate(d, TIMEZONE, 'yyyy-MM'); syncLaborCosts('백석점', ym); syncLaborCosts('원당점', ym); });
+                            return jsonOut_({ ok: true, 영수증: '1분 뒤 시작', 인건비: '지난달·이번 달 다시 셈' }); }
+      case 'laborSync'  : { var ym = /^\d{4}-\d{2}$/.test(String(data.ym || '')) ? data.ym : Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM');
+                            syncLaborCosts('백석점', ym); syncLaborCosts('원당점', ym); return jsonOut_({ ok: true, ym: ym }); }
       default:
         return jsonOut_({ ok: false, error: '알 수 없는 action: ' + data.action });
     }
@@ -2391,8 +2400,8 @@ function dailyProcess() {
     // 🧾 26-10-26 원당 고정비 합계 고치기 — 사장님 「계상이 안 되었다면 바로 실행해 줘」 → 새벽에 한 번만 (속성 표시로 다시 안 돎)
     try { var P_ = PropertiesService.getScriptProperties(); if (!P_.getProperty('고정비_원당_261026')) { 고정비_원당_(false); P_.setProperty('고정비_원당_261026', new Date().toISOString()); } }
     catch (e) { Logger.log('고정비_원당 못 함: ' + e.message); }
-    processFiles("원당점");
-    processFiles("백석점");
+    // 📸 26-12-06 영수증 처리 — 2분 30초 안에서 · 순서는 날마다 바꿈 · 남으면 10분 뒤 이어서 (영수증처리_)
+    영수증처리_(2.5 * 60 * 1000);
 
     // ── 고기값 / 주류·음료 원가 자동 동기화 (추가) ──
     // 최근 2개월만 — 전체를 매일 다시 쓰면 6분 제한을 잡아먹는다
@@ -2583,8 +2592,16 @@ function processFiles(branchName) {
   ensureHeaders(logSheet);
 
   var processed = 0, skipped = 0, errors = 0, 남음 = 0;
-  var files = folder.getFiles();
+  /* 📸 26-12-06 사장님 「3·4·5일 매출이 올라오지 않았는데 분명히 사진을 찍고 했을 것 같은데」
+     원인: 새벽 dailyProcess 가 12/4·5·6 세 번 「6분 초과」로 끊김 (구글 실패 메일) — 원당을 먼저 다 하고(하루 3장 · 4분 가까이)
+           백석은 시간이 없어 못 함 + 폴더의 [완료] 사진 수백 장을 매번 처음부터 다 훑음 + 끊기면 뒤의 알바 인건비 반영도 같이 안 돎
+     → 최근 30일 안에 바뀐 사진만 훑음 (새로 올린 것·이름 바뀐 것) · 끝 시각은 영수증처리_ 가 정함(_FILE_DEADLINE) */
+  var 한달전 = new Date(); 한달전.setDate(한달전.getDate() - 30);
+  var files;
+  try { files = folder.searchFiles("modifiedDate > '" + Utilities.formatDate(한달전, 'UTC', "yyyy-MM-dd'T'HH:mm:ss") + "' and trashed = false"); }
+  catch (e) { Logger.log('최근 파일만 찾기 실패 → 전체: ' + e.message); files = folder.getFiles(); }
   if (!_RUN_START) _RUN_START = new Date().getTime();
+  var 끝시각 = _FILE_DEADLINE || (_RUN_START + MAX_RUN_MS);
 
   while (files.hasNext()) {
     var file = files.next();
@@ -2592,7 +2609,7 @@ function processFiles(branchName) {
 
     // 시간이 다 되면 멈춘다. 처리한 파일은 이미 [완료]로 바뀌어 있어
     // 다음 실행이 이어서 한다. 손실은 없고 지연만 생긴다.
-    if (new Date().getTime() - _RUN_START > MAX_RUN_MS) {
+    if (new Date().getTime() > 끝시각) {
       if (!name.startsWith("[완료]") && !name.startsWith("[확인요망]")) 남음++;
       continue;
     }
@@ -2640,9 +2657,43 @@ function processFiles(branchName) {
   _RUN_STAT.오류 += errors;
   Logger.log("✅ 성공: " + processed + " | ⏭ 스킵: " + skipped + " | ❌ 오류: " + errors);
   if (남음 > 0) {
-    Logger.log("⏳ 시간 초과로 " + 남음 + "장을 남겼습니다 — 내일 새벽 2시에 이어서 처리됩니다.");
-    Logger.log("   매일 조금씩(10장 이내) 올리시면 이런 일이 없습니다.");
+    Logger.log("⏳ 시간 초과로 " + 남음 + "장을 남겼습니다 — 10분 뒤 이어서 처리합니다 (영수증이어처리).");
   }
+  return 남음;
+}
+
+/* 📸 26-12-06 영수증 처리 묶음 — dailyProcess 와 영수증이어처리 가 같이 씀
+   순서  짝수 날은 백석 먼저 · 홀수 날은 원당 먼저 (한쪽만 늘 밀리지 않게)
+   시간  budgetMs 안에서만 → 뒤의 고기값·인건비 동기화가 6분 안에 끝나게
+   남으면 10분 뒤 「영수증이어처리」 한 번 (하루 8번까지 · 스크립트 속성 이어_날짜) */
+var _FILE_DEADLINE = null;
+function 영수증처리_(budgetMs) {
+  _FILE_DEADLINE = new Date().getTime() + budgetMs;
+  var 순서 = (new Date().getDate() % 2 === 0) ? ['백석점', '원당점'] : ['원당점', '백석점'];
+  var 남음 = 0;
+  순서.forEach(function (b) { try { 남음 += processFiles(b) || 0; } catch (e) { Logger.log('[' + b + '] 영수증 처리 오류: ' + e.message); } });
+  _FILE_DEADLINE = null;
+  if (남음 > 0) 이어처리예약_();
+  return 남음;
+}
+function 이어처리예약_() {
+  var P = PropertiesService.getScriptProperties(), 키 = '이어_' + Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMdd'), n = Number(P.getProperty(키) || 0);
+  if (n >= 8) { Logger.log('이어처리 오늘 8번 다 씀 — 내일 새벽에'); return; }
+  P.setProperty(키, String(n + 1));
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === '영수증이어처리') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('영수증이어처리').timeBased().after(10 * 60 * 1000).create();
+  Logger.log('⏰ 10분 뒤 영수증 이어서 처리 (' + (n + 1) + '번째)');
+}
+function 영수증이어처리() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === '영수증이어처리') ScriptApp.deleteTrigger(t); });
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(60000)) { 이어처리예약_(); return; }
+  try {
+    _RUN_START = new Date().getTime(); _RUN_STAT = { 성공: 0, 오류: 0, 거름: 0 };
+    영수증처리_(4.5 * 60 * 1000);
+    // 늦게 들어온 매출·인건비를 그날 밤을 안 기다리고 바로
+    try { syncMeatCosts('백석점', SYNC_RECENT_MONTHS); } catch (e) {}
+  } finally { lock.releaseLock(); }
 }
 
 
