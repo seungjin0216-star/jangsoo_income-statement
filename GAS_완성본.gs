@@ -4199,6 +4199,7 @@ function syncLiquorCosts(branchName, months) {
   var rows  = sheet.getDataRange().getValues();
   var count = 0;
   var 모음  = {};   // 분류|날짜 → { 금액, 내역, 본것 }  — 날짜별로 한 줄만 기록합니다
+  var 실패날 = {};  // 분류|날짜 → true  — 📵 26-12-14 문자가 실패해 업체에 안 간 발주만 있는 날
 
   for (var i = 1; i < rows.length; i++) {
     var row      = rows[i];
@@ -4233,6 +4234,15 @@ function syncLiquorCosts(branchName, months) {
       }
     }
     if (기준 && ymd < 기준) continue;   // 오래된 건 건너뛴다
+
+    // 📵 26-12-14 원당 발주 GAS 가 문자 실패한 줄 I칸에 「발송실패」 → 업체에 안 갔으니 원가 아님
+    //   사장님 「전송 실패하더라도 데이터에 쌓이지 않나?」 → 쌓였음 (원당 12/13 주류 410,900 · 문자 100바이트 > SMS 90)
+    if (String(row[8] || '').indexOf('발송실패') >= 0) {
+      var 분류실패 = (supplier === '주류') ? '주류원가' : (supplier === '콩나물') ? '콩나물' : '음료원가';
+      실패날[분류실패 + '|' + ymd] = true;
+      Logger.log('  📵 발송실패 줄 뺌 [' + 분류실패 + '] ' + ymd + ' (row ' + (i + 1) + ')');
+      continue;
+    }
 
     // body 파싱: "[백석점 발주 ...]\n품목 수량, ..." 또는 "품목 수량, ..." 두 형식 모두 처리
     var itemLine;
@@ -4312,6 +4322,21 @@ function syncLiquorCosts(branchName, months) {
     var detail = g.내역.join(', ') || (g.category + ' 발주 자동집계');
     if (detail.length > 400) detail = detail.slice(0, 397) + '…';
     if (upsertLogEntry(logSheet, g.ymd, g.category, detail, g.금액, branchName, marker)) count++;
+  });
+
+  // 📵 그날 발주가 전부 발송실패 → 이미 잡혀 있던 줄을 0원으로 (지우지 않음 · 항목명에 표시)
+  Object.keys(실패날).forEach(function (키) {
+    if (모음[키] && 모음[키].금액 > 0) return;   // 성공한 발주가 있으면 위에서 그 금액으로 갱신됨
+    var 쪽 = 키.split('|'), marker = '[자동]' + 쪽[0] + '_' + branchName + '_' + 쪽[1];
+    var last = logSheet.getLastRow(); if (last < 2) return;
+    var v = logSheet.getRange(2, 1, last - 1, 6).getValues();
+    for (var k = 0; k < v.length; k++) {
+      if (String(v[k][5]).trim() !== marker || Number(v[k][3]) === 0) continue;
+      logSheet.getRange(k + 2, 4).setValue(0);
+      logSheet.getRange(k + 2, 3).setValue(String(v[k][2]).slice(0, 380) + ' (발송실패 → 0)');
+      logSheet.getRange(k + 2, 7).setValue(Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss'));
+      Logger.log('📵 0원으로 [' + 쪽[0] + '] ' + 쪽[1] + ' (발송실패만 있던 날)'); count++;
+    }
   });
 
   Logger.log('주류·음료 동기화 완료: ' + count + '건');
