@@ -196,7 +196,15 @@ var STAFF_HEADERS  = ['id', '이름', '지점', '월급', '시작연월', '종�
 //    4대보험지점  빈칸 = 지점과 같음 · 다르면 4대보험은 그 지점 손익으로
 //    신고보수    빈칸 = 월급 · 4대보험 신고한 월급이 실제 월급과 다를 때
 
+/* 🔐 26-12-26 직원 이름·월급이 열쇠 없이 보이고 고쳐지던 것 잠금
+   열쇠 = SALES_KEY (사장앱 서버만 가짐) · 알바계산기는 사장앱 서버 로그인을 거쳐서 옴
+   급여잠금_ = false 동안은 열쇠 없이도 됨 (앱들이 옮겨 갈 시간) → 확인 뒤 true 로 바꿔 한 번 더 배포 */
+var 급여잠금_ = false;
+function 열쇠맞음_(key) { var k = PropertiesService.getScriptProperties().getProperty('SALES_KEY'); return !!k && String(key || '') === k; }
+function 급여막힘_(key) { return 급여잠금_ && !열쇠맞음_(key); }
+
 function staffRouter_(data) {
+  if (급여막힘_(data.key)) return jsonOut_({ ok: false, error: '로그인이 필요합니다' });
   // 🔒 26-11-14 사장님 「손익 1~3 다 해」 ② 한 번에 한 곳만 — 직원 저장·동기화가 새벽 처리·영수증과 같은 순간에 로그를 쓰지 않게
   //    (원당 로그 1333행이 「10월 직원급여」 표시인데 날짜·분류가 「9/22 카드매출」로 섞였던 일 · 26-11-08 발견)
   var lock = LockService.getScriptLock();
@@ -552,7 +560,7 @@ var PAYROLL_RULES = [
 function checkAlbaData() {
   var res;
   try {
-    res = UrlFetchApp.fetch(ALBA_SCRIPT_URL + '?t=' + Date.now(), { muteHttpExceptions: true });
+    res = 알바읽기_();
   } catch (e) { Logger.log('❌ 알바계산기 호출 실패: ' + e.message); return; }
 
   var json;
@@ -609,8 +617,7 @@ function 급여내역확인() {
   // ── 알바계산기 데이터 ──
   var alba = null;
   try {
-    var j = JSON.parse(UrlFetchApp.fetch(ALBA_SCRIPT_URL + '?t=' + Date.now(),
-                                         { muteHttpExceptions: true }).getContentText());
+    var j = JSON.parse(알바읽기_().getContentText());
     if (j.ok && j.data) alba = j.data;
   } catch (e) { Logger.log('⚠ 알바계산기 호출 실패: ' + e.message); }
 
@@ -1634,6 +1641,9 @@ function doGet(e) {
     }
   }
 
+  // 🔐 26-12-26 급여·장부가 나오는 읽기는 열쇠가 있어야 (사진있나·기본 답은 그대로)
+  if (['payrollCheck', 'logScan', 'staffList'].indexOf(action) >= 0 && 급여막힘_(e.parameter.key)) return out_(cb, { ok: false, error: '로그인이 필요합니다' });
+
   // 🔍 26-11-07 직원 급여 0원 원인 보기 — 읽기만 (지점·달마다: 로그 「직원급여」 합 · 월별탭 「직원급여」 칸 수식·표시값 · 명부 합)
   if (action === 'payrollCheck') {
     try {
@@ -1827,6 +1837,7 @@ function doPost(e) {
     if (data.action === 'salesSet') return 매출수기라우터_(data);   // ✏️ 26-12-03 사장앱 매출 고치기
     // 🧾 26-11-14 원당 9/22 섞인 줄 — 미리보기는 몇 번이든 · 적용은 한 번만 (속성 원당카드섞임_261114)
     if (data.action === 'fix261114') {
+      if (급여막힘_(data.key)) return jsonOut_({ ok: false, error: '로그인이 필요합니다' });
       var P = PropertiesService.getScriptProperties();
       if (data.apply && P.getProperty('원당카드섞임_261114')) return jsonOut_({ ok: true, 이미: P.getProperty('원당카드섞임_261114') });
       var r = 원당카드섞임_(!data.apply);
@@ -4373,6 +4384,20 @@ function syncLiquorCosts(branchName, months) {
 // ============================================================
 
 var ALBA_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxGpa_Zyok-eV63Otf3C-WpVpiOt8gb4_W18g097IEL9iCUdlBrhMuNltU49u_Cuy5zNQ/exec';
+/* 🔐 26-12-26 알바 서버(누구나 열림) 대신 알바 시트를 바로 읽음 — 알바 서버를 닫아도 인건비가 들어오게
+   모양은 옛 답과 같음 (getContentText → {ok, data}) · 못 읽으면 ok:false → 부르는 쪽이 「데이터 없음」으로 멈추고 장부를 안 건드림 */
+var ALBA_SHEET_ID = '16bUjNBn9A6j9C6VMbAJenUDBTFi2bpyiSvjk6l1bMZc';
+function 알바읽기_() {
+  var 답;
+  try {
+    var v = SpreadsheetApp.openById(ALBA_SHEET_ID).getSheetByName('알바비데이터').getRange('A1').getValue();
+    var d = v ? JSON.parse(v) : null;
+    답 = d && Array.isArray(d.workers) ? { ok: true, data: d } : { ok: false, error: '알바 데이터가 비었습니다' };
+  } catch (e) { 답 = { ok: false, error: '알바 시트를 못 읽음: ' + e.message }; }
+  if (!답.ok) Logger.log('❌ ' + 답.error);
+  var 글 = JSON.stringify(답);
+  return { getContentText: function () { return 글; } };
+}
 
 /**
  * 지점 연결이 끊긴 지급 건을 어느 지점으로 볼지
@@ -4414,7 +4439,7 @@ function syncLaborCosts(branchName, ym) {
   // ① 알바계산기 GAS에서 데이터 조회
   var res;
   try {
-    res = UrlFetchApp.fetch(ALBA_SCRIPT_URL + '?t=' + Date.now(), { muteHttpExceptions: true });
+    res = 알바읽기_();
   } catch(e) {
     Logger.log('알바계산기 GAS 호출 실패: ' + e.message);
     return;
@@ -4725,8 +4750,7 @@ function albaBackupSheet_() {
 function 알바데이터_백업() {
   var raw;
   try {
-    raw = UrlFetchApp.fetch(ALBA_SCRIPT_URL + '?t=' + Date.now(),
-                            { muteHttpExceptions: true }).getContentText();
+    raw = 알바읽기_().getContentText();
   } catch (e) { Logger.log('❌ 알바계산기 호출 실패: ' + e.message); return; }
 
   var j;
@@ -5290,7 +5314,7 @@ function 인건비_전체동기화_적용()   { syncAllLaborMonths_(false); }
 function syncAllLaborMonths_(dryRun) {
   var res, json;
   try {
-    res  = UrlFetchApp.fetch(ALBA_SCRIPT_URL + '?t=' + Date.now(), { muteHttpExceptions: true });
+    res  = 알바읽기_();
     json = JSON.parse(res.getContentText());
   } catch (e) { Logger.log('❌ 알바계산기 호출 실패: ' + e.message); return; }
   if (!json.ok || !json.data) { Logger.log('❌ 데이터 없음'); return; }
@@ -5335,7 +5359,7 @@ function syncAllLaborMonths_(dryRun) {
 function check지점불명() {
   var res, json;
   try {
-    res  = UrlFetchApp.fetch(ALBA_SCRIPT_URL + '?t=' + Date.now(), { muteHttpExceptions: true });
+    res  = 알바읽기_();
     json = JSON.parse(res.getContentText());
   } catch (e) { Logger.log('❌ 호출 실패: ' + e.message); return; }
   if (!json.ok || !json.data) { Logger.log('❌ 데이터 없음'); return; }
