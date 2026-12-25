@@ -1823,6 +1823,7 @@ function doPost(e) {
     //    당근 광고비처럼 「충전식」이라 영수증이 없는 것들을 위한 통로입니다.
     //    앱에서 계정을 고르고 금액을 적어 보내면 로그에 한 줄 들어갑니다.
     if (data.action === 'direct') return 직접입력_(data);
+    if (data.action === 'pnlRead') return 손익읽기_(data);   // 🔐 26-12-25 사장앱 손익 읽기 (열쇠 필요)
     if (data.action === 'salesSet') return 매출수기라우터_(data);   // ✏️ 26-12-03 사장앱 매출 고치기
     // 🧾 26-11-14 원당 9/22 섞인 줄 — 미리보기는 몇 번이든 · 적용은 한 번만 (속성 원당카드섞임_261114)
     if (data.action === 'fix261114') {
@@ -2248,6 +2249,30 @@ function 기록키_(item, amount) {
      다르면  있던 줄은 분류 「카드매출_수기대체」처럼 바꿔 합계에서 빠지게 (지우지 않음 · 규칙 ④) → 새 줄 「[수기]매출_지점_날짜_분류」
    ⚠️ 나중에 그날 마감정산서가 또 분석돼 들어오면 recordDataSafely 가 「_수기있음」으로 넣어 두 번 안 잡힘
    ⚠️ 전진법 — 사장님이 그날을 고칠 때만 그날만 */
+/* 🔐 26-12-25 손익 읽기 — 옛 배포(@65)의 getProfitLoss 를 여기로 옮김. 계산은 한 글자도 안 바꿈 (B13:C61 표시 그대로)
+   왜  옛 배포본은 비밀번호가 코드에 박혀 있어 바꿀 수 없었고, 그 번호가 공개된 옛 화면에 적혀 있었음
+   열쇠 = SALES_KEY (사장앱 Netlify OWNER_BOT_KEY 와 같은 값) · 틀리면 거절 · 읽기만 함 */
+function 손익읽기_(data) {
+  var key = PropertiesService.getScriptProperties().getProperty('SALES_KEY');
+  if (!key || String(data.key || '') !== key) return jsonOut_({ success: false, message: '열쇠가 맞지 않습니다' });
+  try {
+    var branch = String(data.store || ''), year = Number(data.year), month = Number(data.month);
+    if (!BRANCH_CONFIG[branch]) return jsonOut_({ success: false, message: '지점 모름' });
+    if (!(year >= 2020 && year <= 2100 && month >= 1 && month <= 12)) return jsonOut_({ success: false, message: '연월 모양' });
+    var ss = SpreadsheetApp.openById(BRANCH_CONFIG[branch].ssId.trim());
+    var name = String(year).slice(-2) + '년 ' + month + '월 손익계산서';
+    var sh = ss.getSheetByName(name) || ss.getSheetByName(year + '년 ' + month + '월 손익계산서');
+    if (!sh) return jsonOut_({ success: false, message: name + ' 시트를 찾지 못했습니다.' });
+    var pnlData = sh.getRange('B13:C61').getValues()
+      .map(function (r) { return { label: String(r[0]).trim(), value: Number(r[1]) || 0 }; })
+      .filter(function (i) { return i.label !== '' && i.label !== '0' && i.label !== '항목'; });
+    var latestDay = '-', 날 = sh.getRange('G11:AK11').getValues()[0], 카드 = sh.getRange('G15:AK15').getValues()[0];
+    for (var j = 카드.length - 1; j >= 0; j--) {
+      if (Number(카드[j]) > 0) { latestDay = (날[j] instanceof Date) ? String(날[j].getDate()) : String(날[j]).replace(/[^0-9]/g, ''); break; }
+    }
+    return jsonOut_({ success: true, pnlData: pnlData, latestDay: latestDay });
+  } catch (err) { return jsonOut_({ success: false, message: '서버 오류: ' + err.message }); }
+}
 var 매출분류_ = ['카드매출', '현금매출', '배달매출'];
 function 매출수기라우터_(data) {
   var key = PropertiesService.getScriptProperties().getProperty('SALES_KEY');
