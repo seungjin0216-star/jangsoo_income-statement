@@ -199,7 +199,7 @@ var STAFF_HEADERS  = ['id', '이름', '지점', '월급', '시작연월', '종�
 /* 🔐 26-12-26 직원 이름·월급이 열쇠 없이 보이고 고쳐지던 것 잠금
    열쇠 = SALES_KEY (사장앱 서버만 가짐) · 알바계산기는 사장앱 서버 로그인을 거쳐서 옴
    급여잠금_ = false 동안은 열쇠 없이도 됨 (앱들이 옮겨 갈 시간) → 확인 뒤 true 로 바꿔 한 번 더 배포 */
-var 급여잠금_ = false;
+var 급여잠금_ = true;
 function 열쇠맞음_(key) { var k = PropertiesService.getScriptProperties().getProperty('SALES_KEY'); return !!k && String(key || '') === k; }
 function 급여막힘_(key) { return 급여잠금_ && !열쇠맞음_(key); }
 
