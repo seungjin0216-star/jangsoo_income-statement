@@ -1641,6 +1641,9 @@ function doGet(e) {
     }
   }
 
+  // 💸 26-12-27 직원앱이 방금 넣은 금액이 들어갔나 — 상태만 (금액·내용은 안 나감)
+  if (action === '직접됨') return out_(cb, { ok: true, 상태: CacheService.getScriptCache().get('direct_' + String(e.parameter.cid || '')) || '없음' });
+
   // 🔐 26-12-26 급여·장부가 나오는 읽기는 열쇠가 있어야 (사진있나·기본 답은 그대로)
   if (['payrollCheck', 'logScan', 'staffList'].indexOf(action) >= 0 && 급여막힘_(e.parameter.key)) return out_(cb, { ok: false, error: '로그인이 필요합니다' });
 
@@ -1833,6 +1836,7 @@ function doPost(e) {
     //    당근 광고비처럼 「충전식」이라 영수증이 없는 것들을 위한 통로입니다.
     //    앱에서 계정을 고르고 금액을 적어 보내면 로그에 한 줄 들어갑니다.
     if (data.action === 'direct') return 직접입력_(data);
+    if (data.action === 'pendList' || data.action === 'pendSet') return 대기라우터_(data);   // 💸 26-12-27 확인할 지출
     if (data.action === 'pnlRead') return 손익읽기_(data);   // 🔐 26-12-25 사장앱 손익 읽기 (열쇠 필요)
     if (data.action === 'salesSet') return 매출수기라우터_(data);   // ✏️ 26-12-03 사장앱 매출 고치기
     // 🧾 26-11-14 원당 9/22 섞인 줄 — 미리보기는 몇 번이든 · 적용은 한 번만 (속성 원당카드섞임_261114)
@@ -3194,16 +3198,109 @@ function 관리비분리_(dryRun) {
 
 function 직접입력_(data) {
   // 🔒 26-11-14 ② 한 번에 한 곳만 (staffRouter_ 와 같은 까닭)
-  var lock = LockService.getScriptLock();
+  var lock = LockService.getScriptLock(), 답;
   try { lock.waitLock(30000); } catch (e) { return jsonOut_({ success: false, error: '다른 처리가 돌고 있어요 — 잠시 뒤 다시' }); }
-  try { return 직접입력안_(data); } finally { try { 로그이상알림_(); } catch (e) {} lock.releaseLock(); }
+  try { 답 = 직접입력안_(data); } finally { try { 로그이상알림_(); } catch (e) {} lock.releaseLock(); }
+  if (_새대기) { var 새 = _새대기; _새대기 = null; 대기알림_(새); }   // 알림은 잠금을 푼 뒤 (느린 인터넷이 장부를 막지 않게)
+  return 답;
+}
+
+/* ── 💸 지출 상한 (26-12-27) ─────────────────────────────────────
+   사장님께 드린 방식: 그 항목의 지난 6달 최고액 × 2 를 넘으면 장부에 넣기 전에 사장님께 먼저
+   🔴 막는 것이 아니라 미루는 것 — 「확인대기」 시트에 그대로 남고, 사장앱에서 「넣기」를 눌러야 장부에 들어감
+   🔴 장부(지출및매출로그)는 「넣기」 전까지 한 칸도 안 바뀜 · 이미 있는 줄은 안 건드림 (전진법)
+   ⚠️ 최고액에서 「최근 30일 안에 직접 넣은 것」은 뺌 — 조금씩 올려 상한을 키우는 것을 막으려고
+   ⚠️ 영수증 사진 · 매출 고치기 · 급여 · 새벽 처리는 이 길을 안 지나감 */
+var 직접항목_ = {
+  '백석점': ['가게카드', '콩나물', '매장관리비', '가스사용료', '광고비', '기타세금', '기타잡비용'],
+  '원당점': ['배달매출', '가게내부카드', '가게외부카드', '키위', '매장관리비', '가스사용료', '기타세금', '기타잡비용']
+};
+var 상한배수_ = 2, 상한최소_ = 100000, 상한처음_ = 300000, 대기최대_ = 30;
+var 대기머리_ = ['번호', '날짜', '분류', '항목명', '금액', '지점', '이유', '넣은시각', '상태', '처리시각', '넣은금액'];
+var _새대기 = null;
+var 사장앱알림주소_ = 'https://endearing-frangollo-dc109d.netlify.app/.netlify/functions/owner-api?a=pendpush';
+
+function 장부줄_(sheet) { var n = sheet.getLastRow(); return n < 2 ? [] : sheet.getRange(2, 1, n - 1, 7).getValues(); }
+function 날짜글_(d) { return Utilities.formatDate(d, TIMEZONE, 'yyyy-MM-dd'); }
+function 글만_(s, n) { return String(s || '').replace(/^[\s=+\-@]+/, '').replace(/[\r\n\t]+/g, ' ').slice(0, n).trim(); }   // 시트가 수식으로 읽지 않게
+function 직접상한_(줄들, cat, 지금) {
+  var 여섯달전 = new Date(지금.getTime() - 183 * 864e5), 한달전 = new Date(지금.getTime() - 30 * 864e5), 오늘 = 날짜글_(지금), 최고 = 0, 오늘합 = 0;
+  줄들.forEach(function (r) {
+    var c = String(r[1]).trim(); if ((분류바꾸기_[c] || c) !== cat) return;
+    var 돈 = Number(r[3]) || 0; if (돈 <= 0) return;
+    var 직접 = /^\[직접입력\]$/.test(String(r[5]).trim()), 때 = toDate_(r[6]), d = toDate_(r[0]);
+    if (직접 && 때 && 날짜글_(때) === 오늘) 오늘합 += 돈;
+    if (직접 && (!때 || 때 >= 한달전)) return;
+    if (d && d >= 여섯달전 && d <= 지금 && 돈 > 최고) 최고 = 돈;
+  });
+  return { 최고: 최고, 오늘합: 오늘합, 상한: 최고 ? Math.max(상한최소_, Math.ceil(최고 * 상한배수_ / 10000) * 10000) : 상한처음_ };
+}
+/** 사장님께 먼저 물어야 하는 까닭 — 없으면 '' */
+function 대기이유_(줄들, store, cat, amount, d, 지금) {
+  if ((직접항목_[store] || []).indexOf(cat) < 0) return '앱에 없는 항목';
+  var 쉼 = function (n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
+  var 날 = 날짜글_(d), 지난달 = 날짜글_(new Date(지금.getFullYear(), 지금.getMonth() - 1, 1));
+  if (날 > 날짜글_(지금)) return '아직 오지 않은 날짜';
+  if (날 < 지난달) return '지난달보다 앞선 날짜';
+  var s = 직접상한_(줄들, cat, 지금);
+  if (amount > s.상한) return s.최고 ? '평소보다 큼 (6달 최고 ' + 쉼(s.최고) + '원)' : '지난 6달 기록이 없는 항목';
+  if (amount + s.오늘합 > s.상한) return '오늘 넣은 합계가 큼 (' + 쉼(amount + s.오늘합) + '원)';
+  return '';
+}
+function 대기시트_(store, 만들기) {
+  var ss = SpreadsheetApp.openById(BRANCH_CONFIG[store].ssId), sh = ss.getSheetByName('확인대기');
+  if (!sh && 만들기) { sh = ss.insertSheet('확인대기', ss.getNumSheets()); sh.appendRow(대기머리_); }
+  return sh;
+}
+function 대기줄_(sh) {
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 대기머리_.length).getValues().map(function (r, i) {
+    var d = toDate_(r[1]), t = toDate_(r[7]);
+    return { 행: i + 2, id: String(r[0]), 날짜: d ? 날짜글_(d) : String(r[1]), 분류: String(r[2]), 항목명: String(r[3]), 금액: Number(r[4]) || 0, 이유: String(r[6]),
+             넣은시각: t ? Utilities.formatDate(t, TIMEZONE, 'yyyy-MM-dd HH:mm') : String(r[7]), 상태: String(r[8]) }; });
+}
+function 대기알림_(p) {
+  try {
+    var r = UrlFetchApp.fetch(사장앱알림주소_, { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { 'x-bot-key': PropertiesService.getScriptProperties().getProperty('SALES_KEY') || '' }, payload: JSON.stringify(p) });
+    if (r.getResponseCode() === 200 && JSON.parse(r.getContentText()).sent > 0) return;
+  } catch (e) { Logger.log('사장앱 알림 실패: ' + e.message); }
+  notifyOwner_('확인할 지출 1건 — ' + p.분류, p.지점 + ' ' + p.날짜 + ' ' + p.분류 + ' ' + p.금액 + '원\n' + p.이유 + '\n\n아직 장부에 안 넣었습니다. 사장앱에서 넣을지 골라 주세요.');
+}
+/** 사장앱 — 목록(pendList) · 넣기/안 넣기(pendSet) · 열쇠 필요 */
+function 대기라우터_(data) {
+  if (!열쇠맞음_(data.key)) return jsonOut_({ ok: false, error: '로그인이 필요합니다' });
+  var store = String(data.store || ''); if (!BRANCH_CONFIG[store]) return jsonOut_({ ok: false, error: '지점 모름' });
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(30000); } catch (e) { return jsonOut_({ ok: false, error: '다른 처리가 돌고 있어요 — 잠시 뒤 다시' }); }
+  try {
+    var sh = 대기시트_(store, false), 지금 = new Date(), 시각 = Utilities.formatDate(지금, TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
+    var 열린 = function () { return 대기줄_(sh).filter(function (x) { return x.상태 === '대기'; }); };
+    var 장부 = SpreadsheetApp.openById(BRANCH_CONFIG[store].ssId).getSheetByName('지출및매출로그');
+    if (data.action === 'pendList') {
+      var 줄들 = 장부 ? 장부줄_(장부) : [];
+      return jsonOut_({ ok: true, items: 열린(), 상한: (직접항목_[store] || []).map(function (c) { var s = 직접상한_(줄들, c, 지금); return { 분류: c, 최고: s.최고, 상한: s.상한 }; }) });
+    }
+    var p = 대기줄_(sh).filter(function (x) { return x.id === String(data.id); })[0];
+    if (!p) return jsonOut_({ ok: false, error: '없는 항목입니다' });
+    if (p.상태 !== '대기') return jsonOut_({ ok: true, 이미: p.상태, items: 열린() });
+    if (data.ok !== true) { sh.getRange(p.행, 9, 1, 3).setValues([['안 넣음', 시각, 0]]); SpreadsheetApp.flush(); return jsonOut_({ ok: true, items: 열린() }); }
+    var 돈 = data.금액 === undefined ? p.금액 : Number(data.금액);
+    if (!(돈 > 0) || 돈 !== Math.floor(돈) || 돈 > 1000000000) return jsonOut_({ ok: false, error: '금액이 이상합니다' });
+    var 표 = '[직접입력·확인] ' + p.id;   // ⚠️ 장부에 넣고 상태를 못 바꾼 채 끊겼어도 두 번 안 들어가게 이 표로 확인
+    if (!장부줄_(장부).some(function (r) { return String(r[5]) === 표; })) { 장부.appendRow([p.날짜, p.분류, p.항목명 || p.분류, 돈, store, 표, 시각, '']); }
+    sh.getRange(p.행, 9, 1, 3).setValues([['넣음', 시각, 돈]]); SpreadsheetApp.flush();
+    return jsonOut_({ ok: true, items: 열린() });
+  } catch (e) { return jsonOut_({ ok: false, error: e.message }); } finally { lock.releaseLock(); }
 }
 function 직접입력안_(data) {
   var store  = data.store || '백석점';
-  var cat    = String(data.분류 || data.category || '').trim();
+  var cat    = 글만_(data.분류 || data.category, 30);
   if (분류바꾸기_[cat]) cat = 분류바꾸기_[cat];   // 옛 이름이 와도 시트 계정 이름으로 (26-10-03)
   var amount = parseInt(String(data.금액 || data.amount || '0').replace(/[^0-9]/g, ''), 10) || 0;
-  var memo   = String(data.항목명 || data.memo || '').trim();
+  var memo   = 글만_(data.항목명 || data.memo, 60);
+  var cid    = /^[\w-]{8,40}$/.test(String(data.cid || '')) ? 'direct_' + data.cid : '', 기억 = CacheService.getScriptCache();   // 직원앱이 붙인 번호
+  if (cid && 기억.get(cid)) return jsonOut_({ success: true, 상태: 기억.get(cid), dup: true });   // 같은 누름이 두 번 와도 한 번만
   var ymd    = String(data.날짜 || data.date || '').trim();
 
   if (!cat)      return jsonOut_({ success: false, error: '분류가 비었습니다' });
@@ -3221,18 +3318,32 @@ function 직접입력안_(data) {
   var logSheet = ss.getSheetByName('지출및매출로그') || ss.insertSheet('지출및매출로그');
   ensureHeaders(logSheet);
 
+  // 💸 26-12-27 평소보다 큰 금액은 장부 대신 「확인대기」로
+  var 지금 = new Date(), 이유 = 대기이유_(장부줄_(logSheet), store, cat, amount, d, 지금);
+  if (이유) {
+    var ps = 대기시트_(store, true);
+    if (대기줄_(ps).filter(function (x) { return x.상태 === '대기'; }).length >= 대기최대_) return jsonOut_({ success: false, error: '확인을 기다리는 것이 너무 많습니다' });
+    var id = Utilities.getUuid().slice(0, 13);
+    ps.appendRow([id, 날짜문자, cat, memo || cat, amount, store, 이유, Utilities.formatDate(지금, TIMEZONE, 'yyyy-MM-dd HH:mm:ss'), '대기', '', '']);
+    SpreadsheetApp.flush();
+    if (cid) 기억.put(cid, '대기', 21600);
+    _새대기 = { 지점: store, 날짜: 날짜문자, 분류: cat, 금액: amount, 이유: 이유 };
+    return jsonOut_({ success: true, 상태: '대기', 이유: 이유, message: '사장님 확인 뒤 장부에 들어갑니다' });
+  }
+
   // 같은 것이 이미 있나 — 막지는 않고 알려만 준다
   var 이미있음 = !!기존기록키_(logSheet)[날짜문자 + '|' + cat + '|' + amount];
 
   var nowStr = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
   logSheet.appendRow([날짜문자, cat, memo || cat, amount, store, '[직접입력]', nowStr, '']);
   SpreadsheetApp.flush();
+  if (cid) 기억.put(cid, '기록', 21600);
 
   Logger.log('✍️ 직접입력 [' + store + '] ' + 날짜문자 + ' ' + cat + ' ' +
              amount.toLocaleString() + '원' + (이미있음 ? '  ⚠️ 같은 것이 이미 있었음' : ''));
 
   return jsonOut_({
-    success: true,
+    success: true, 상태: '기록',
     날짜: 날짜문자, 분류: cat, 금액: amount,
     중복의심: 이미있음,
     message: (이미있음 ? '⚠️ 같은 날 같은 금액이 이미 있습니다. 두 번 넣으신 게 맞나요?' : '기록했습니다')
